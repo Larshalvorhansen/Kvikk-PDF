@@ -21,6 +21,8 @@ pub fn build_layout(
     let mut y = PAGE_MARGIN;
     let mut content_width = viewport_width;
     let mut pages_per_group = 1usize;
+    // Book-style spread: page 1 alone on the right, then 2–3, 4–5, …
+    let leading_slots = if mode == ViewMode::Spread && pages.len() > 1 { 1 } else { 0 };
 
     let grid_spec = match mode {
         ViewMode::Spread => Some((2, 1)),
@@ -60,7 +62,7 @@ pub fn build_layout(
         let mut group_start = 0usize;
         y = GRID_MARGIN;
 
-        while group_start < pages.len() {
+        while group_start < pages.len() + leading_slots {
             let group_top = y;
 
             for row_index in 0..grid_rows {
@@ -68,7 +70,11 @@ pub fn build_layout(
                 let mut placed = Vec::with_capacity(cols);
 
                 for col_index in 0..cols {
-                    let page = group_start + row_index * cols + col_index;
+                    let slot = group_start + row_index * cols + col_index;
+                    if slot < leading_slots {
+                        continue;
+                    }
+                    let page = slot - leading_slots;
                     let Some(metric) = pages.get(page).copied() else { break };
                     let crop = crop_for_page(crops, crop_enabled, page);
                     let raw_w = metric.width_pt * crop.width() * BASE_PX_PER_POINT;
@@ -145,6 +151,7 @@ pub fn build_layout(
         content_width,
         content_height,
         pages_per_group,
+        leading_slots,
     }
 }
 
@@ -224,8 +231,8 @@ fn overview_grid_spec(pages: &[PageMetric], viewport_width: f32, viewport_height
 
 #[cfg(test)]
 mod tests {
-    use super::{columns_for_fixed_rows, overview_grid_spec};
-    use crate::model::PageMetric;
+    use super::{build_layout, columns_for_fixed_rows, overview_grid_spec};
+    use crate::model::{PageMetric, ViewMode};
 
     fn portrait_pages(count: usize) -> Vec<PageMetric> {
         vec![PageMetric { width_pt: 595.0, height_pt: 842.0 }; count]
@@ -251,5 +258,49 @@ mod tests {
         assert!(cols * rows >= 300);
         assert!(rows <= 14);
         assert!(cols >= 22);
+    }
+
+    #[test]
+    fn spread_puts_first_page_alone_on_the_right() {
+        let pages = portrait_pages(6);
+        let layout = build_layout(&pages, &[], false, ViewMode::Spread, 1.0, 1600.0, 1000.0);
+        let rows: Vec<Vec<usize>> = layout
+            .rows
+            .iter()
+            .map(|row| row.pages.iter().map(|p| p.page).collect())
+            .collect();
+        assert_eq!(rows, vec![vec![0], vec![1, 2], vec![3, 4], vec![5]]);
+
+        // Page 1 occupies the right-hand cell; even-indexed pages after it sit on the right.
+        let cover = layout.placed_page(0).unwrap();
+        let left = layout.placed_page(1).unwrap();
+        let right = layout.placed_page(2).unwrap();
+        assert!(cover.x > 800.0);
+        assert!(left.x < 800.0 && right.x > 800.0);
+        assert!((cover.x - right.x).abs() < 0.5);
+    }
+
+    #[test]
+    fn spread_groups_navigate_as_book_spreads() {
+        let pages = portrait_pages(7);
+        let layout = build_layout(&pages, &[], false, ViewMode::Spread, 1.0, 1600.0, 1000.0);
+        let canon: Vec<usize> = (0..7).map(|p| layout.canonical_page(p)).collect();
+        assert_eq!(canon, vec![0, 1, 1, 3, 3, 5, 5]);
+    }
+
+    #[test]
+    fn single_page_spread_has_no_cover_offset() {
+        let pages = portrait_pages(1);
+        let layout = build_layout(&pages, &[], false, ViewMode::Spread, 1.0, 1600.0, 1000.0);
+        assert_eq!(layout.leading_slots, 0);
+        assert_eq!(layout.rows.len(), 1);
+    }
+
+    #[test]
+    fn other_grids_have_no_cover_offset() {
+        let pages = portrait_pages(20);
+        let layout = build_layout(&pages, &[], false, ViewMode::Rows2, 1.0, 1600.0, 1000.0);
+        assert_eq!(layout.leading_slots, 0);
+        assert_eq!(layout.rows[0].pages[0].page, 0);
     }
 }

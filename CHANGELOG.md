@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Changed view mode `3` to a book-style spread: page 1 is shown alone on the right, followed by 2–3, 4–5, and so on, so left- and right-hand pages land on the correct side. `Space`/`Shift+Space` step through these spreads.
+
 ## 0.6.3
 
 - Added `⌘K` visual page-margin cropping. Kvikk analyzes page content bounds lazily with PDFium, caches the crop per page, and uses the cropped geometry for layout, rendering, text selection, and PDF-link hit-testing without modifying the PDF.

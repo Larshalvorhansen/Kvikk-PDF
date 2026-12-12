@@ -12,7 +12,11 @@ use eframe::egui::{self, Color32, ColorImage, Key, Pos2, Rect, Sense, Stroke, Te
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
+    time::{Duration, SystemTime},
 };
+
+/// How often the open PDF is checked for changes on disk.
+const RELOAD_POLL_SECONDS: f64 = 0.5;
 
 const COMMANDS: &[(&str, &str)] = &[
     ("Ctrl/⌘ F or /", "Search inside the PDF"),
@@ -48,8 +52,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("9", "Overview: fit the whole PDF"),
     ("⌘1–⌘8", "Switch to tab 1–8"),
     ("⌘9", "Switch to the last tab"),
-    ("F", "Toggle fullscreen"),
-    ("Ctrl/⌘ C", "Copy selected PDF text"),
+    ("F / ⌃⌘F", "Toggle fullscreen"),
+    ("Ctrl/⌘ C / right-click", "Copy selected PDF text"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +80,9 @@ struct BitmapEntry {
     normal: Option<TextureHandle>,
     inverted: Option<TextureHandle>,
     last_used: u64,
+    /// Rendered from a previous version of a reloaded file. Still drawn so the
+    /// page does not flash blank, but replaced as soon as a fresh render arrives.
+    stale: bool,
 }
 
 impl BitmapEntry {
@@ -121,6 +128,31 @@ struct TabSlot {
     path: Option<PathBuf>,
     title: String,
     state: Option<TabState>,
+    /// Modification stamp of the file as it was when last (re)loaded.
+    file_stamp: Option<FileStamp>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(FileStamp {
+        modified: metadata.modified().ok(),
+        len: metadata.len(),
+    })
+}
+
+/// A reload is opened under a fresh doc_id so late events from the old version
+/// can never be mixed into the new one; the swap happens once it has opened.
+#[derive(Clone, Copy, Debug)]
+struct PendingReload {
+    old_doc_id: u64,
+    new_doc_id: u64,
+    stamp: FileStamp,
 }
 
 pub struct KvikkApp {
@@ -188,6 +220,12 @@ pub struct KvikkApp {
     link_probe_id: u64,
     link_probe_signature: Option<(usize, i32, i32)>,
     hover_link_target: Option<LinkTarget>,
+
+    auto_reload: bool,
+    next_reload_check: f64,
+    reload_candidate: Option<FileStamp>,
+    reload_pending: Option<PendingReload>,
+    reload_failed_stamp: Option<FileStamp>,
 
     status: String,
     last_viewport: Vec2,
@@ -280,6 +318,11 @@ impl KvikkApp {
             link_probe_id: 0,
             link_probe_signature: None,
             hover_link_target: None,
+            auto_reload: true,
+            next_reload_check: 0.0,
+            reload_candidate: None,
+            reload_pending: None,
+            reload_failed_stamp: None,
             status: "Drop a PDF here or open one from the menu.".into(),
             last_viewport: Vec2::ZERO,
             startup_path,
@@ -373,6 +416,9 @@ impl KvikkApp {
     }
 
     fn save_active_tab(&mut self) {
+        // A reload belongs to the tab being left; it is redone when the tab is
+        // active again, because its stored stamp will still differ from the file.
+        self.cancel_pending_reload();
         let Some(index) = self.active_tab else { return };
         let state = self.capture_current_tab_state();
         if let Some(tab) = self.tabs.get_mut(index) {
@@ -547,12 +593,14 @@ impl KvikkApp {
                     .is_some_and(|tab| tab.doc_id == 0 && tab.path.is_none())
             });
 
+        let stamp = file_stamp(&path);
         if let Some(index) = replace_blank {
             if let Some(tab) = self.tabs.get_mut(index) {
                 tab.doc_id = doc_id;
                 tab.path = Some(path.clone());
                 tab.title = fallback_title;
                 tab.state = None;
+                tab.file_stamp = stamp;
             }
         } else {
             self.save_active_tab();
@@ -562,6 +610,7 @@ impl KvikkApp {
                 path: Some(path.clone()),
                 title: fallback_title,
                 state: None,
+                file_stamp: stamp,
             });
             self.active_tab = Some(index);
         }
@@ -584,6 +633,7 @@ impl KvikkApp {
             path: None,
             title: "New Tab".into(),
             state: None,
+            file_stamp: None,
         });
         self.active_tab = Some(index);
         self.reset_current_blank();
@@ -690,9 +740,133 @@ impl KvikkApp {
     }
 
 
+    /// Watches the active PDF for changes on disk and reloads it in place,
+    /// keeping view mode, zoom and reading position.
+    fn poll_file_changes(&mut self, ctx: &egui::Context) {
+        if !self.auto_reload || self.document.is_none() || self.reload_pending.is_some() {
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_secs_f64(RELOAD_POLL_SECONDS));
+        let now = ctx.input(|i| i.time);
+        if now < self.next_reload_check {
+            return;
+        }
+        self.next_reload_check = now + RELOAD_POLL_SECONDS;
+
+        let Some(tab) = self.active_tab.and_then(|index| self.tabs.get(index)) else { return };
+        let Some(path) = tab.path.clone() else { return };
+        let known = tab.file_stamp;
+        // A missing file usually means an editor is replacing it; just wait.
+        let Some(stamp) = file_stamp(&path) else {
+            self.reload_candidate = None;
+            return;
+        };
+        if Some(stamp) == known || Some(stamp) == self.reload_failed_stamp {
+            self.reload_candidate = None;
+            return;
+        }
+        // Only reload once the file has stopped changing for one poll interval,
+        // so a PDF that LaTeX or an exporter is still writing is not loaded half-done.
+        if self.reload_candidate != Some(stamp) {
+            self.reload_candidate = Some(stamp);
+            return;
+        }
+        self.reload_candidate = None;
+
+        self.next_doc_id = self.next_doc_id.wrapping_add(1).max(1);
+        let new_doc_id = self.next_doc_id;
+        self.reload_pending = Some(PendingReload {
+            old_doc_id: self.doc_id,
+            new_doc_id,
+            stamp,
+        });
+        self.backend.high(BackendCommand::Open { doc_id: new_doc_id, path });
+    }
+
+    fn cancel_pending_reload(&mut self) {
+        if let Some(pending) = self.reload_pending.take() {
+            // Commands run in order, so the replacement is closed right after it opens.
+            self.backend.high(BackendCommand::Close { doc_id: pending.new_doc_id });
+        }
+        self.reload_candidate = None;
+        self.reload_failed_stamp = None;
+    }
+
+    fn finish_reload(&mut self, ctx: &egui::Context, pending: PendingReload, info: DocumentInfo) {
+        if pending.old_doc_id != self.doc_id {
+            self.backend.high(BackendCommand::Close { doc_id: pending.new_doc_id });
+            return;
+        }
+
+        let count = info.pages.len();
+        let anchor = if self.view_mode.is_grid() || self.last_viewport == Vec2::ZERO {
+            None
+        } else {
+            let viewport = Rect::from_min_size(Pos2::ZERO, self.last_viewport);
+            self.capture_anchor(viewport, None)
+        }
+        .filter(|anchor| anchor.page < count);
+        let current_page = self.current_page.min(count.saturating_sub(1));
+
+        self.backend.high(BackendCommand::Close { doc_id: pending.old_doc_id });
+        self.doc_id = pending.new_doc_id;
+        if let Some(tab) = self.active_tab.and_then(|index| self.tabs.get_mut(index)) {
+            tab.doc_id = pending.new_doc_id;
+            tab.file_stamp = Some(pending.stamp);
+            tab.title = info.title.clone();
+        }
+
+        self.invalidate_render_requests(0);
+        // Keep the old bitmaps on screen until fresh ones replace them.
+        for entry in self.bitmaps.values_mut() {
+            entry.stale = true;
+        }
+        self.crops = vec![None; count];
+        self.crop_requested.clear();
+        self.native_text = vec![None; count];
+        self.search_text = vec![None; count];
+        self.text_requested.clear();
+        self.ocr_queued.clear();
+        self.ocr_queued_set.clear();
+        self.ocr_in_flight.clear();
+        self.ocr_done.clear();
+        self.search_results.clear();
+        self.search_result_index = None;
+        self.search_index_cursor = 0;
+        self.selection_anchor = None;
+        self.selection_focus = None;
+        self.link_probe_signature = None;
+        self.hover_link_target = None;
+        self.reload_failed_stamp = None;
+        self.status.clear();
+
+        self.pending_anchor = anchor;
+        self.pending_goto = if anchor.is_none() { Some(current_page) } else { None };
+        self.document = Some(info);
+        self.layout_dirty = true;
+        self.update_window_title(ctx);
+        ctx.request_repaint();
+    }
+
     fn poll_backend(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.backend.events.try_recv() {
             match event {
+                BackendEvent::Opened { doc_id, info }
+                    if self.reload_pending.is_some_and(|pending| pending.new_doc_id == doc_id) =>
+                {
+                    if let Some(pending) = self.reload_pending.take() {
+                        self.finish_reload(ctx, pending, info);
+                    }
+                }
+                BackendEvent::Error { doc_id, message }
+                    if self.reload_pending.is_some_and(|pending| pending.new_doc_id == doc_id) =>
+                {
+                    if let Some(pending) = self.reload_pending.take() {
+                        // Keep showing the previous version; try again when the file changes.
+                        self.reload_failed_stamp = Some(pending.stamp);
+                        self.status = format!("Auto-reload failed, showing the previous version. {message}");
+                    }
+                }
                 BackendEvent::Opened { doc_id, info } => {
                     let count = info.pages.len();
                     if doc_id == self.doc_id {
@@ -742,6 +916,7 @@ impl KvikkApp {
                     rgba,
                 } if doc_id == self.doc_id && generation == self.render_generation => {
                     self.render_in_flight.remove(&(page, pixel_width));
+                    self.bitmaps.retain(|_, entry| !(entry.page == page && entry.stale));
                     self.bitmaps.insert(
                         (page, pixel_width),
                         BitmapEntry {
@@ -753,6 +928,7 @@ impl KvikkApp {
                             normal: None,
                             inverted: None,
                             last_used: self.frame_no,
+                            stale: false,
                         },
                     );
                     ctx.request_repaint();
@@ -1262,7 +1438,10 @@ impl KvikkApp {
     }
 
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
-        self.fullscreen = !self.fullscreen;
+        // The window may also have left fullscreen via the OS (green button, Esc),
+        // so toggle from the real state rather than our last request.
+        let current = ctx.input(|i| i.viewport().fullscreen).unwrap_or(self.fullscreen);
+        self.fullscreen = !current;
         if self.fullscreen {
             self.show_menu = false;
         }
@@ -1295,7 +1474,16 @@ impl KvikkApp {
         // search box is open), so `?` remains a global command.
         self.question_down = ctx.input(|i| i.key_down(Key::Questionmark));
 
-        let (events, modifiers, space, escape, enter, command_f, command_c) = ctx.input(|i| {
+        // ⌃⌘F is the standard macOS fullscreen shortcut. It must be checked
+        // before ⌘F (search), which would otherwise also match.
+        if cfg!(target_os = "macos")
+            && ctx.input(|i| i.modifiers.mac_cmd && i.modifiers.ctrl && i.key_pressed(Key::F))
+        {
+            self.toggle_fullscreen(ctx);
+            return;
+        }
+
+        let (events, modifiers, space, escape, enter, command_f) = ctx.input(|i| {
             (
                 i.events.clone(),
                 i.modifiers,
@@ -1303,9 +1491,11 @@ impl KvikkApp {
                 i.key_pressed(Key::Escape),
                 i.key_pressed(Key::Enter),
                 i.modifiers.command && i.key_pressed(Key::F),
-                i.modifiers.command && i.key_pressed(Key::C),
             )
         });
+        // egui turns Ctrl/⌘C into Event::Copy and swallows the key press, so
+        // checking for Key::C never fires.
+        let copy_requested = events.iter().any(|event| matches!(event, egui::Event::Copy));
 
         if ctx.input(|i| {
             i.modifiers.command
@@ -1364,6 +1554,11 @@ impl KvikkApp {
             return;
         }
 
+        // While a text field (the search box) has focus it handles copy itself.
+        if copy_requested && !ctx.egui_wants_keyboard_input() {
+            self.copy_selection(ctx);
+        }
+
         if self.search_open {
             if escape {
                 self.search_open = false;
@@ -1371,12 +1566,6 @@ impl KvikkApp {
                 self.next_search_result(modifiers.shift);
             }
             return;
-        }
-
-        if command_c {
-            if let Some(text) = self.selected_text() {
-                ctx.copy_text(text);
-            }
         }
 
         if space {
@@ -1461,6 +1650,12 @@ impl KvikkApp {
         self.goto_active = false;
         self.goto_buffer.clear();
         self.goto_deadline = None;
+    }
+
+    fn copy_selection(&mut self, ctx: &egui::Context) {
+        if let Some(text) = self.selected_text() {
+            ctx.copy_text(text);
+        }
     }
 
     fn selected_text(&self) -> Option<String> {
@@ -1575,7 +1770,7 @@ impl KvikkApp {
 
     fn request_render(&mut self, page: usize, pixel_width: u32) {
         let key = (page, pixel_width);
-        if self.bitmaps.contains_key(&key)
+        if self.bitmaps.get(&key).is_some_and(|entry| !entry.stale)
             || self.render_failed.contains(&key)
             || !self.render_in_flight.insert(key)
         {
@@ -1783,8 +1978,11 @@ impl KvikkApp {
                 let source_display_width = placed.w / placed.crop.width();
                 let desired = self.desired_render_width(source_display_width, pixels_per_point);
                 let best = self.best_bitmap_key(placed.page, desired);
-                let has_good_enough = best.is_some_and(|(_, width)| {
-                    width as f32 >= desired as f32 * 0.90 && width as f32 <= desired as f32 * 1.55
+                let has_good_enough = best.is_some_and(|key| {
+                    let (_, width) = key;
+                    width as f32 >= desired as f32 * 0.90
+                        && width as f32 <= desired as f32 * 1.55
+                        && self.bitmaps.get(&key).is_some_and(|entry| !entry.stale)
                 });
                 if !has_good_enough && (best.is_none() || self.render_debounce_frames == 0) {
                     self.request_render(placed.page, desired);
@@ -1833,6 +2031,14 @@ impl KvikkApp {
 
         self.handle_link_hover(ui, &response, &screen_pages);
         self.handle_selection_input(ui, &response, viewport, &screen_pages);
+        if self.selection_anchor.is_some() {
+            response.context_menu(|ui| {
+                if ui.button("Copy").clicked() {
+                    self.copy_selection(ui.ctx());
+                    ui.close();
+                }
+            });
+        }
         self.handle_link_click(ui, &response, &screen_pages);
         self.prune_bitmap_cache(&visible_pages);
 
@@ -2190,6 +2396,16 @@ impl KvikkApp {
                     if ui.button("Search").clicked() {
                         self.open_search();
                     }
+                    if ui
+                        .selectable_label(self.auto_reload, "Auto-reload")
+                        .on_hover_text("Reload the PDF automatically when the file changes on disk")
+                        .clicked()
+                    {
+                        self.auto_reload = !self.auto_reload;
+                        if !self.auto_reload {
+                            self.cancel_pending_reload();
+                        }
+                    }
                     if ui.button("F Fullscreen").clicked() {
                         self.toggle_fullscreen(ui.ctx());
                     }
@@ -2334,6 +2550,7 @@ impl eframe::App for KvikkApp {
             self.open_path(path);
         }
         self.poll_backend(&ctx);
+        self.poll_file_changes(&ctx);
         self.pump_indexing();
 
         let viewport_hint = if self.last_viewport != Vec2::ZERO {

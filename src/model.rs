@@ -169,6 +169,10 @@ pub struct DocumentLayout {
     /// current layout. This is calculated by layout.rs because modes 4–8
     /// have a dynamic number of columns.
     pub pages_per_group: usize,
+    /// Number of empty slots placed before the first page. The two-page spread
+    /// uses 1 so page 1 sits alone on the right like a book cover, keeping
+    /// even pages on the left and odd pages on the right.
+    pub leading_slots: usize,
 }
 
 impl DocumentLayout {
@@ -195,7 +199,12 @@ impl DocumentLayout {
 
     pub fn canonical_page(&self, page: usize) -> usize {
         let step = self.pages_per_group.max(1);
-        if step > 1 { (page / step) * step } else { page }
+        if step > 1 {
+            let slot = page + self.leading_slots;
+            ((slot / step) * step).saturating_sub(self.leading_slots)
+        } else {
+            page
+        }
     }
 
     pub fn canonical_page_at_y(&self, y: f32) -> usize {

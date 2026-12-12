@@ -64,7 +64,7 @@ Licensed under the MIT License.
 | Pinch / Ctrl-scroll | Zoom around pointer |
 | `1` | Fit width |
 | `2` | Fit height |
-| `3` | 2 pages, 2×1 |
+| `3` | Two-page book spread: page 1 alone on the right, then 2–3, 4–5, … |
 | `4` | 2 rows of pages; columns adapt to the window |
 | `5` | 3 rows of pages; columns adapt to the window |
 | `6` | 4 rows of pages; columns adapt to the window |
