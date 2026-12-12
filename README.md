@@ -113,6 +113,31 @@ inverse_search = nvim --server /tmp/nvim.sock --remote-send "<C-\\><C-N>:drop %f
 
 The `KVIKK_INVERSE_SEARCH` environment variable overrides the config file. The result or any error is shown in the toolbar.
 
+### Forward search: from the source to the PDF
+
+```sh
+kvikk --synctex-forward LINE:COLUMN:/path/to/file.tex /path/to/file.pdf
+```
+
+If Kvikk is already running, the request goes to the open window over a per-user socket and the command exits right away; otherwise Kvikk is started first. Kvikk opens the PDF (or switches to its tab), scrolls to the line and briefly highlights it. `LINE:FILE` without a column also works. The `.synctex.gz` file is looked for next to the PDF and then in `.aux/`, `aux/`, `build/`, `out/` and `_build/` beside it.
+
+With VimTeX:
+
+```lua
+vim.g.vimtex_view_method = "general"
+vim.g.vimtex_view_general_viewer = "/Applications/kvikk pdf.app/Contents/MacOS/kvikk"
+vim.g.vimtex_view_general_options = "--synctex-forward @line:@col:@tex @pdf"
+```
+
+VimTeX checks that the viewer is executable by splitting the setting on spaces, so if the path contains a space, put a small `kvikk` wrapper script on your `PATH` that runs the binary above and set the viewer to `"kvikk"`. `\lv` then jumps to the cursor. To follow the cursor after every build, as Skim's sync option does, add:
+
+```lua
+vim.api.nvim_create_autocmd("User", {
+  pattern = "VimtexEventCompileSuccess",
+  command = "VimtexView",
+})
+```
+
 ## About
 
 This software was initially built as a tool for personal use. But why not share it with others?
@@ -198,4 +223,4 @@ You can also test the association from Terminal with:
 open -a "kvikk pdf" /path/to/file.pdf
 ```
 
-Kvikk registers as a PDF viewer and reports successful document opens back to Finder. Opening a PDF from Finder creates a new tab whether Kvikk is launching or already running.
+Kvikk registers as a PDF viewer and reports successful document opens back to Finder. Opening a PDF from Finder creates a new tab whether Kvikk is launching or already running; if that PDF is already open, Kvikk switches to its tab instead.

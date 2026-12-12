@@ -1,6 +1,9 @@
 //! SyncTeX inverse search: ⌘/Ctrl+Shift+click a spot in the PDF to open the
 //! matching LaTeX source line in your editor (Skim-style).
 //!
+//! SyncTeX forward search (`forward`): find where a source line ended up in the
+//! PDF, for `kvikk --synctex-forward` (see `ipc.rs`).
+//!
 //! Kvikk runs the `synctex` tool that ships with TeX Live to map the click to a
 //! source file and line, then runs a configurable editor command. The default
 //! command targets Neovim with VimTeX; see `README.md` for other editors.
@@ -311,9 +314,179 @@ fn find_program(name: &str, search_path: &OsString) -> Option<PathBuf> {
     })
 }
 
+/// Aux directories searched for `<name>.synctex.gz` when it is not next to the PDF.
+const AUX_DIRS: &[&str] = &[".aux", "aux", "build", "out", "_build"];
+
+/// Where a source line ended up in the PDF. Coordinates are PDF points with
+/// the origin at the top-left corner of the page, as SyncTeX reports them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ForwardHit {
+    /// Zero-based page index.
+    pub page: usize,
+    pub x: f32,
+    pub y: f32,
+    pub h: f32,
+    pub v: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl ForwardHit {
+    /// The box SyncTeX reported, as (left, top, right, bottom) from the page's
+    /// top-left corner. Falls back to a thin full-width band around `y` when the
+    /// box is degenerate, which happens for some vertical-mode records.
+    pub fn rect_from_top(&self, page_width: f32) -> (f32, f32, f32, f32) {
+        if self.width > 0.5 && self.height > 0.5 {
+            (self.h, self.v - self.height, self.h + self.width, self.v)
+        } else {
+            (0.0, self.y - 9.0, page_width, self.y + 3.0)
+        }
+    }
+}
+
+/// Forward search: where does `line` of `tex` appear in `pdf`? Ok(None) means
+/// SyncTeX had no match (or no `.synctex.gz` was found).
+pub fn forward(pdf: &Path, tex: &Path, line: u32, column: u32) -> Result<Option<ForwardHit>, String> {
+    let search_path = search_path();
+    let synctex = find_program("synctex", &search_path).ok_or_else(|| {
+        "could not find the `synctex` tool. It comes with TeX Live / MacTeX.".to_string()
+    })?;
+    for dir in synctex_dirs(pdf) {
+        let mut command = Command::new(&synctex);
+        command
+            .arg("view")
+            .arg("-i")
+            .arg(format!("{line}:{column}:{}", tex.display()))
+            .arg("-o")
+            .arg(pdf);
+        if let Some(dir) = &dir {
+            command.arg("-d").arg(dir);
+        }
+        let output = command
+            .env("PATH", &search_path)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|error| format!("could not run synctex: {error}"))?;
+        if let Some(hit) = parse_synctex_view(&String::from_utf8_lossy(&output.stdout)) {
+            return Ok(Some(hit));
+        }
+    }
+    Ok(None)
+}
+
+/// Candidate directories holding the `.synctex.gz` file: none (next to the
+/// PDF) first, then common aux directories that exist.
+fn synctex_dirs(pdf: &Path) -> Vec<Option<PathBuf>> {
+    let mut dirs = vec![None];
+    if let Some(parent) = pdf.parent() {
+        for name in AUX_DIRS {
+            let dir = parent.join(name);
+            if dir.is_dir() {
+                dirs.push(Some(dir));
+            }
+        }
+    }
+    dirs
+}
+
+/// Parses the first record of `synctex view` output.
+pub fn parse_synctex_view(output: &str) -> Option<ForwardHit> {
+    let mut lines = output
+        .lines()
+        .skip_while(|line| !line.starts_with("SyncTeX result begin"));
+    lines.next()?;
+    let mut record: Vec<(&str, &str)> = Vec::new();
+    for line in lines {
+        if line.starts_with("SyncTeX result end") {
+            break;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        // Each record starts with an Output: line; stop at the second one.
+        if key == "Output" && !record.is_empty() {
+            break;
+        }
+        record.push((key, value));
+    }
+    let get = |key: &str| {
+        record
+            .iter()
+            .find(|(k, _)| *k == key)
+            .and_then(|(_, value)| value.trim().parse::<f32>().ok())
+    };
+    let page = get("Page")?;
+    if page < 1.0 {
+        return None;
+    }
+    Some(ForwardHit {
+        page: page as usize - 1,
+        x: get("x").unwrap_or(0.0),
+        y: get("y").unwrap_or(0.0),
+        h: get("h").unwrap_or(0.0),
+        v: get("v").unwrap_or(0.0),
+        width: get("W").unwrap_or(0.0),
+        height: get("H").unwrap_or(0.0),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const VIEW: &str = "This is SyncTeX command line utility, version 1.5
+SyncTeX result begin
+Output:/tmp/doc/./main.pdf
+Page:2
+x:148.712845
+y:318.230286
+h:133.768356
+v:320.623169
+W:343.711060
+H:9.464111
+before:
+offset:0
+middle:
+after:
+Output:/tmp/doc/./main.pdf
+Page:3
+x:1.0
+y:2.0
+h:3.0
+v:4.0
+W:5.0
+H:6.0
+before:
+offset:0
+middle:
+after:
+SyncTeX result end
+";
+
+    #[test]
+    fn parses_first_view_record() {
+        let hit = parse_synctex_view(VIEW).expect("hit");
+        assert_eq!(hit.page, 1);
+        assert!((hit.h - 133.768356).abs() < 1e-3);
+        assert!((hit.v - 320.623169).abs() < 1e-3);
+        assert!((hit.width - 343.71106).abs() < 1e-3);
+        let (l, t, r, b) = hit.rect_from_top(595.0);
+        assert!(l < r && t < b);
+    }
+
+    #[test]
+    fn empty_view_result_is_none() {
+        let out = "SyncTeX result begin\nSyncTeX result end\n";
+        assert!(parse_synctex_view(out).is_none());
+        assert!(parse_synctex_view("").is_none());
+    }
+
+    #[test]
+    fn degenerate_box_falls_back_to_band() {
+        let hit = ForwardHit { page: 0, x: 10.0, y: 100.0, h: 0.0, v: 0.0, width: 0.0, height: 0.0 };
+        assert_eq!(hit.rect_from_top(500.0), (0.0, 91.0, 500.0, 103.0));
+    }
 
     #[test]
     fn splits_the_default_vimtex_command() {

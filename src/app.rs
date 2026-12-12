@@ -1,5 +1,6 @@
 use crate::{
     backend::{BackendCommand, BackendEvent, PdfBackend},
+    ipc::ForwardResult,
     layout::build_layout,
     model::{
         DocumentInfo, DocumentLayout, LinkTarget, PageCrop, PageTextData, PdfBounds, PlacedPage,
@@ -7,6 +8,7 @@ use crate::{
         MAX_MANUAL_ZOOM, MAX_RENDER_WIDTH, MIN_NATIVE_TEXT_CHARS, MIN_RENDER_WIDTH,
         PAGE_TURN_MAX_SECONDS, PAGE_TURN_MIN_SECONDS, PAGE_TURN_REFERENCE_DISTANCE, SPEED_LEVELS,
     },
+    platform,
 };
 use eframe::egui::{self, Color32, ColorImage, Key, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2};
 use std::{
@@ -18,6 +20,11 @@ use std::{
 
 /// How often the open PDF is checked for changes on disk.
 const RELOAD_POLL_SECONDS: f64 = 0.5;
+
+/// How long the SyncTeX forward-search highlight stays fully visible, and how
+/// long it then takes to fade out.
+const SYNC_HIGHLIGHT_HOLD_SECONDS: f64 = 1.2;
+const SYNC_HIGHLIGHT_FADE_SECONDS: f64 = 0.8;
 
 const COMMANDS: &[(&str, &str)] = &[
     ("Ctrl/⌘ F or /", "Search inside the PDF"),
@@ -150,6 +157,14 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
     })
 }
 
+/// Where the last forward search landed, painted as a short-lived highlight.
+#[derive(Clone, Copy, Debug)]
+struct SyncHighlight {
+    page: usize,
+    bounds: PdfBounds,
+    shown_at: f64,
+}
+
 /// A reload is opened under a fresh doc_id so late events from the old version
 /// can never be mixed into the new one; the swap happens once it has opened.
 #[derive(Clone, Copy, Debug)]
@@ -227,6 +242,9 @@ pub struct KvikkApp {
 
     inverse_search_tx: Sender<String>,
     inverse_search_rx: Receiver<String>,
+    /// A resolved forward search waiting for its PDF to be open and laid out.
+    pending_forward: Option<ForwardResult>,
+    sync_highlight: Option<SyncHighlight>,
 
     auto_reload: bool,
     next_reload_check: f64,
@@ -329,6 +347,8 @@ impl KvikkApp {
             hover_link_target: None,
             inverse_search_tx,
             inverse_search_rx,
+            pending_forward: None,
+            sync_highlight: None,
             auto_reload: true,
             next_reload_check: 0.0,
             reload_candidate: None,
@@ -579,9 +599,23 @@ impl KvikkApp {
         self.status = "Drop a PDF here or press O to open one.".into();
     }
 
-    fn open_path(&mut self, path: PathBuf) {
+    /// Index of the open tab showing `path`, comparing resolved paths.
+    fn tab_for_path(&self, path: &Path) -> Option<usize> {
+        let wanted = canonical(path);
+        self.tabs
+            .iter()
+            .position(|tab| tab.path.as_deref().is_some_and(|p| canonical(p) == wanted))
+    }
+
+    fn open_path(&mut self, ctx: &egui::Context, path: PathBuf) {
         if !is_pdf(&path) {
             self.status = "That file does not look like a PDF.".into();
+            return;
+        }
+        // A PDF that is already open (for example sent again by an editor or by
+        // Finder) switches to its tab instead of opening a duplicate.
+        if let Some(index) = self.tab_for_path(&path) {
+            self.switch_tab(ctx, index);
             return;
         }
 
@@ -630,9 +664,9 @@ impl KvikkApp {
         self.backend.high(BackendCommand::Open { doc_id, path });
     }
 
-    fn open_pdf_dialog(&mut self) {
+    fn open_pdf_dialog(&mut self, ctx: &egui::Context) {
         if let Some(path) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).pick_file() {
-            self.open_path(path);
+            self.open_path(ctx, path);
         }
     }
 
@@ -1069,6 +1103,115 @@ impl KvikkApp {
         }
     }
 
+    /// Pick up resolved forward searches (`kvikk --synctex-forward`).
+    fn receive_forward_searches(&mut self, ctx: &egui::Context) {
+        for result in platform::take_forwards() {
+            if let Some(error) = &result.error {
+                self.status = error.clone();
+            }
+            match self.tab_for_path(&result.pdf) {
+                Some(index) => self.switch_tab(ctx, index),
+                None => self.open_path(ctx, result.pdf.clone()),
+            }
+            if result.hit.is_some() {
+                self.pending_forward = Some(result);
+            }
+        }
+    }
+
+    /// Scroll to a forward-search hit once its PDF is active and laid out.
+    fn apply_pending_forward(&mut self, viewport: Rect, now: f64) {
+        let Some(result) = self.pending_forward.as_ref() else { return };
+        let Some(hit) = result.hit else {
+            self.pending_forward = None;
+            return;
+        };
+        let active_path = self
+            .active_tab
+            .and_then(|index| self.tabs.get(index))
+            .and_then(|tab| tab.path.as_deref())
+            .map(canonical);
+        if active_path != Some(canonical(&result.pdf)) {
+            // The user moved to another tab before the PDF finished opening.
+            self.pending_forward = None;
+            return;
+        }
+        // Still opening or reloading: try again next frame.
+        let Some(document) = self.document.as_ref() else { return };
+        if self.reload_pending.is_some() || self.layout_dirty {
+            return;
+        }
+        if hit.page >= document.pages.len() {
+            self.status = format!("SyncTeX points at page {}, but the PDF has fewer pages.", hit.page + 1);
+            self.pending_forward = None;
+            return;
+        }
+        let metric = document.pages[hit.page];
+        let Some(placed) = self.layout.placed_page(hit.page) else { return };
+
+        let (left, top, right, bottom) = hit.rect_from_top(metric.width_pt);
+        let bounds = PdfBounds {
+            left,
+            right,
+            top: metric.height_pt - top,
+            bottom: metric.height_pt - bottom,
+        };
+        let crop = placed.crop;
+        let y_norm = ((top / metric.height_pt.max(0.001)) - crop.top) / crop.height();
+        let x_norm = (((left + right) * 0.5 / metric.width_pt.max(0.001)) - crop.left) / crop.width();
+        let content_y = placed.y + placed.h * y_norm.clamp(0.0, 1.0);
+        let content_x = placed.x + placed.w * x_norm.clamp(0.0, 1.0);
+
+        if self.view_mode.is_grid() || placed.h <= viewport.height() {
+            // The whole page (or page group) fits: show it from the top.
+            self.goto_page(hit.page);
+        } else {
+            // Put the line about a third of the way down the window.
+            self.scroll_y = content_y - viewport.height() * 0.3;
+        }
+        if self.layout.content_width > viewport.width() {
+            self.scroll_x = content_x - viewport.width() * 0.5;
+        }
+        self.clamp_scroll(viewport.size());
+        self.page_turn_elapsed = 0.0;
+        self.sync_highlight = Some(SyncHighlight { page: hit.page, bounds, shown_at: now });
+        self.pending_forward = None;
+    }
+
+    fn paint_sync_highlight(&self, painter: &egui::Painter, placed: PlacedPage, screen_rect: Rect, now: f64) {
+        let Some(highlight) = self.sync_highlight else { return };
+        if highlight.page != placed.page {
+            return;
+        }
+        let Some(document) = self.document.as_ref() else { return };
+        let Some(metric) = document.pages.get(placed.page) else { return };
+        let age = now - highlight.shown_at;
+        let alpha = if age < SYNC_HIGHLIGHT_HOLD_SECONDS {
+            1.0
+        } else {
+            1.0 - (age - SYNC_HIGHLIGHT_HOLD_SECONDS) / SYNC_HIGHLIGHT_FADE_SECONDS
+        } as f32;
+        if alpha <= 0.0 {
+            return;
+        }
+        if let Some(rect) = pdf_bounds_to_screen(
+            highlight.bounds,
+            metric.width_pt,
+            metric.height_pt,
+            placed.crop,
+            screen_rect,
+        ) {
+            let rect = rect.expand(2.0);
+            painter.rect_filled(rect, 2.0, Color32::from_rgba_unmultiplied(255, 200, 0, (70.0 * alpha) as u8));
+            painter.rect_stroke(
+                rect,
+                2.0,
+                Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 170, 0, (220.0 * alpha) as u8)),
+                egui::StrokeKind::Outside,
+            );
+        }
+    }
+
     fn queue_text(&mut self, page: usize, high_priority: bool) {
         if page >= self.page_count()
             || self.native_text.get(page).and_then(|v| v.as_ref()).is_some()
@@ -1478,7 +1621,7 @@ impl KvikkApp {
             .map(|file| file.path().to_path_buf())
             .filter(|path| is_pdf(path))
         {
-            self.open_path(path);
+            self.open_path(ctx, path);
         }
 
         // Update the hold-to-help key before any early return (for example while the
@@ -1556,7 +1699,7 @@ impl KvikkApp {
         }
 
         if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::O)) {
-            self.open_pdf_dialog();
+            self.open_pdf_dialog(ctx);
             return;
         }
 
@@ -1672,7 +1815,7 @@ impl KvikkApp {
                             'j' => self.speed_slower(),
                             'l' => self.speed_faster(),
                             'f' => self.toggle_fullscreen(ctx),
-                            'o' => self.open_pdf_dialog(),
+                            'o' => self.open_pdf_dialog(ctx),
                             '0' => self.reset_zoom(viewport),
                             '1' => self.set_mode(ViewMode::FitWidth, viewport),
                             '2' => self.set_mode(ViewMode::FitHeight, viewport),
@@ -1973,6 +2116,9 @@ impl KvikkApp {
             return viewport;
         }
 
+        let now = ui.ctx().input(|i| i.time);
+        self.apply_pending_forward(viewport, now);
+
         let zoom_delta = ui.ctx().input(|i| i.zoom_delta());
         if (zoom_delta - 1.0).abs() > 0.001 && response.hovered() {
             let pointer = ui.ctx().input(|i| i.pointer.hover_pos());
@@ -2098,6 +2244,7 @@ impl KvikkApp {
                     self.queue_text(placed.page, false);
                 }
                 self.paint_selection(&painter, placed, screen_rect);
+                self.paint_sync_highlight(&painter, placed, screen_rect, now);
 
                 if self
                     .search_result_index
@@ -2134,6 +2281,14 @@ impl KvikkApp {
         }
         self.handle_link_click(ui, &response, &screen_pages);
         self.prune_bitmap_cache(&visible_pages);
+
+        if let Some(highlight) = self.sync_highlight {
+            if now - highlight.shown_at > SYNC_HIGHLIGHT_HOLD_SECONDS + SYNC_HIGHLIGHT_FADE_SECONDS {
+                self.sync_highlight = None;
+            } else {
+                ui.ctx().request_repaint();
+            }
+        }
 
         if self.pacer_mode == PacerMode::PageTurn {
             self.paint_page_turn_indicator(&painter, viewport);
@@ -2442,7 +2597,8 @@ impl KvikkApp {
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("O Open PDF").clicked() {
-                        self.open_pdf_dialog();
+                        let ctx = ui.ctx().clone();
+                        self.open_pdf_dialog(&ctx);
                     }
                     ui.separator();
                     if ui.button(if self.is_playing { "K Pause" } else { "K Play" }).clicked() {
@@ -2669,14 +2825,15 @@ impl eframe::App for KvikkApp {
         let ctx = ui.ctx().clone();
 
         if let Some(path) = self.startup_path.take() {
-            self.open_path(path);
+            self.open_path(&ctx, path);
         }
         for path in crate::platform::take_open_paths()
             .into_iter()
             .filter(|path| is_pdf(path))
         {
-            self.open_path(path);
+            self.open_path(&ctx, path);
         }
+        self.receive_forward_searches(&ctx);
         self.poll_backend(&ctx);
         while let Ok(message) = self.inverse_search_rx.try_recv() {
             self.status = message;
@@ -2813,6 +2970,10 @@ fn pretty_duration(seconds: f32) -> String {
     } else {
         format!("{seconds:.1}s")
     }
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn is_pdf(path: &Path) -> bool {
