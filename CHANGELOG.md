@@ -3,6 +3,9 @@
 ## Unreleased
 
 - Changed view mode `3` to a book-style spread: page 1 is shown alone on the right, followed by 2–3, 4–5, and so on, so left- and right-hand pages land on the correct side. `Space`/`Shift+Space` step through these spreads.
+- Fixed copying selected text: egui delivers `Ctrl/⌘ C` as a copy event rather than a key press, so the old shortcut never fired. Also added a right-click **Copy** menu.
+- Added `⌃⌘F` on macOS to toggle fullscreen. Fullscreen toggling now follows the window's real state, so leaving fullscreen through the OS no longer desyncs the `F` key.
+- Added auto-reload, on by default: the active PDF is reloaded when its file changes on disk, once the file has stopped changing, keeping view mode, zoom, and reading position. The previous pages stay on screen until the new render arrives, so there is no blank flash. If a reload fails, the previous version stays visible. Tabs that changed while in the background reload when you switch to them.
 
 ## 0.6.3
 

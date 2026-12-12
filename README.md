@@ -21,7 +21,8 @@ Licensed under the MIT License.
 - Native Rust desktop application. No browser or webview.
 - Fast virtualized PDF rendering with a bounded bitmap cache.
 - Search embedded PDF text and OCR scanned/image-only pages.
-- Select and copy native PDF text.
+- Select and copy native PDF text with `Ctrl/⌘ C` or the right-click menu.
+- Auto-reload: when the PDF changes on disk (for example after a LaTeX build), Kvikk reloads it and keeps your view mode, zoom, and reading position. On by default; toggle it in the toolbar.
 - Click PDF links directly. Internal links jump to their destination; web and mail links open in the system app.
 - Link hover uses a hand cursor and shows the destination before you click.
 - Black fullscreen reading mode and PDF inversion.
@@ -73,8 +74,8 @@ Licensed under the MIT License.
 | `9` | Dynamic overview: fit all or nearly all pages on screen |
 | `Ctrl/⌘ 1`–`8` | Switch to tabs 1–8 |
 | `Ctrl/⌘ 9` | Switch to the last tab |
-| `F` | Toggle fullscreen |
-| `Ctrl/⌘ C` | Copy selected text |
+| `F` or `⌃⌘F` (macOS) | Toggle fullscreen |
+| `Ctrl/⌘ C` or right-click → Copy | Copy selected text |
 
 Modes `4`–`8` keep a fixed row count but calculate their column count from the current window shape and the PDF’s average page aspect ratio. Resizing the window therefore changes how many pages fit in each navigation group without changing the requested number of rows. Mode `9` remains a fully dynamic whole-document overview. For example, a ten-page portrait PDF will typically use a compact layout such as 5×2, while a roughly 300-page PDF may use around 24–26 columns depending on the window aspect ratio.
 
