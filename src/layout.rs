@@ -46,13 +46,16 @@ pub fn build_layout(
         let grid_usable_w = (viewport_width - GRID_MARGIN * 2.0).max(16.0);
         let grid_usable_h = (viewport_height - GRID_MARGIN * 2.0).max(16.0);
         let min_cell = if mode == ViewMode::Overview { 2.0 } else { 16.0 };
-        let cell_w = ((grid_usable_w - GRID_GAP * cols.saturating_sub(1) as f32) / cols as f32)
+        // The two-page spread is shown like an open book: no gap at the spine.
+        let spread = mode == ViewMode::Spread;
+        let col_gap = if spread { 0.0 } else { GRID_GAP };
+        let cell_w = ((grid_usable_w - col_gap * cols.saturating_sub(1) as f32) / cols as f32)
             .max(min_cell);
         let cell_h = ((grid_usable_h - GRID_GAP * grid_rows.saturating_sub(1) as f32)
             / grid_rows as f32)
             .max(min_cell);
         content_width = content_width.max(
-            GRID_MARGIN * 2.0 + cols as f32 * cell_w + cols.saturating_sub(1) as f32 * GRID_GAP,
+            GRID_MARGIN * 2.0 + cols as f32 * cell_w + cols.saturating_sub(1) as f32 * col_gap,
         );
         pages_per_group = if mode == ViewMode::Overview {
             pages.len().max(1)
@@ -82,8 +85,13 @@ pub fn build_layout(
                     let scale = (cell_w / raw_w).min(cell_h / raw_h).clamp(0.001, 5.0);
                     let w = raw_w * scale;
                     let h = raw_h * scale;
-                    let cell_x = GRID_MARGIN + col_index as f32 * (cell_w + GRID_GAP);
-                    let x = cell_x + (cell_w - w) * 0.5;
+                    let cell_x = GRID_MARGIN + col_index as f32 * (cell_w + col_gap);
+                    let x = if spread {
+                        // Left page hugs the spine from the left, right page from the right.
+                        if col_index == 0 { cell_x + cell_w - w } else { cell_x }
+                    } else {
+                        cell_x + (cell_w - w) * 0.5
+                    };
                     let page_y = row_y + (cell_h - h) * 0.5;
 
                     placed.push(PlacedPage {
@@ -275,9 +283,22 @@ mod tests {
         let cover = layout.placed_page(0).unwrap();
         let left = layout.placed_page(1).unwrap();
         let right = layout.placed_page(2).unwrap();
-        assert!(cover.x > 800.0);
-        assert!(left.x < 800.0 && right.x > 800.0);
+        assert!(cover.x >= 800.0);
+        assert!(left.x < 800.0 && right.x >= 800.0);
         assert!((cover.x - right.x).abs() < 0.5);
+    }
+
+    #[test]
+    fn spread_pages_meet_at_the_spine_without_a_gap() {
+        let pages = portrait_pages(6);
+        let layout = build_layout(&pages, &[], false, ViewMode::Spread, 1.0, 1600.0, 1000.0);
+        let left = layout.placed_page(1).unwrap();
+        let right = layout.placed_page(2).unwrap();
+        assert!((left.x + left.w - right.x).abs() < 0.01);
+        // The spine is the middle of the window, so the cover lines up with right pages.
+        let cover = layout.placed_page(0).unwrap();
+        assert!((cover.x - 800.0).abs() < 0.01);
+        assert!((right.x - 800.0).abs() < 0.01);
     }
 
     #[test]

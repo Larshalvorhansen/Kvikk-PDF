@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Removed the gap between the two pages in view mode `3`; the pages now meet at the spine like an open book.
+- Added `gg` to go to the start and `G` to go to the end of the PDF. `Home`/`End` and `⌘↑`/`⌘↓` do the same.
+- Added arrow keys: `→`/`←` turn to the next/previous page or page group, and `↓`/`↑` scroll. In grid modes, `↓`/`↑` step one page group so the grid stays aligned.
 - Changed view mode `3` to a book-style spread: page 1 is shown alone on the right, followed by 2–3, 4–5, and so on, so left- and right-hand pages land on the correct side. `Space`/`Shift+Space` step through these spreads.
 - Fixed copying selected text: egui delivers `Ctrl/⌘ C` as a copy event rather than a key press, so the old shortcut never fired. Also added a right-click **Copy** menu.
 - Added `⌃⌘F` on macOS to toggle fullscreen. Fullscreen toggling now follows the window's real state, so leaving fullscreen through the OS no longer desyncs the `F` key.

@@ -23,6 +23,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("Enter / Shift+Enter", "Next / previous search result"),
     ("Esc", "Close search"),
     ("g#", "Go to page #, e.g. g45"),
+    ("gg / G", "Go to the start / end"),
     ("Hold ?", "Show this command list"),
     ("S", "Show / hide menu"),
     ("I", "Invert PDF"),
@@ -31,7 +32,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("K", "Play / pause pacer"),
     ("J", "Slower pacer"),
     ("L", "Faster pacer"),
-    ("Space", "Next page / page group"),
+    ("Space / → / ←", "Next / previous page or page group"),
+    ("↓ / ↑", "Scroll down / up (page groups in grid modes)"),
     ("Shift + Space", "Top of current page/group, then previous"),
     ("+", "Zoom in"),
     ("−", "Zoom out"),
@@ -1572,6 +1574,44 @@ impl KvikkApp {
             self.next_page(modifiers.shift);
         }
 
+        let (arrow_up, arrow_down, arrow_left, arrow_right, home, end) = ctx.input(|i| {
+            (
+                i.key_pressed(Key::ArrowUp),
+                i.key_pressed(Key::ArrowDown),
+                i.key_pressed(Key::ArrowLeft),
+                i.key_pressed(Key::ArrowRight),
+                i.key_pressed(Key::Home),
+                i.key_pressed(Key::End),
+            )
+        });
+        if home || (modifiers.command && arrow_up) {
+            self.goto_start();
+        } else if end || (modifiers.command && arrow_down) {
+            self.goto_end();
+        } else if !modifiers.command && !modifiers.alt {
+            if arrow_right {
+                self.next_page(false);
+            }
+            if arrow_left {
+                self.next_page(true);
+            }
+            if arrow_up || arrow_down {
+                if self.view_mode.is_grid() {
+                    // Grid groups fill exactly one window, so stepping by group
+                    // keeps them aligned instead of showing half of two groups.
+                    self.next_page(arrow_up);
+                } else {
+                    let height = viewport
+                        .map(|v| v.height())
+                        .unwrap_or(self.last_viewport.y)
+                        .max(1.0);
+                    let step = (height * 0.12).max(40.0);
+                    self.scroll_y += if arrow_down { step } else { -step };
+                    self.page_turn_elapsed = 0.0;
+                }
+            }
+        }
+
         for event in events {
             match event {
                 egui::Event::Text(text) if !modifiers.command && !modifiers.ctrl && !modifiers.alt => {
@@ -1582,7 +1622,21 @@ impl KvikkApp {
                             continue;
                         }
 
+                        if ch == 'G' {
+                            self.goto_active = false;
+                            self.goto_buffer.clear();
+                            self.goto_deadline = None;
+                            self.goto_end();
+                            continue;
+                        }
+
                         if self.goto_active {
+                            if ch == 'g' && self.goto_buffer.is_empty() {
+                                self.goto_active = false;
+                                self.goto_deadline = None;
+                                self.goto_start();
+                                continue;
+                            }
                             if ch.is_ascii_digit() {
                                 self.goto_buffer.push(ch);
                                 self.goto_deadline = Some(now + 0.45);
@@ -1639,6 +1693,28 @@ impl KvikkApp {
             }
         }
 
+    }
+
+    fn goto_start(&mut self) {
+        self.page_turn_elapsed = 0.0;
+        self.goto_page(0);
+        if !self.layout_dirty {
+            self.scroll_y = 0.0;
+        }
+    }
+
+    fn goto_end(&mut self) {
+        let count = self.page_count();
+        if count == 0 {
+            return;
+        }
+        self.page_turn_elapsed = 0.0;
+        self.goto_page(count - 1);
+        // In scrolling modes, go all the way to the bottom of the last page.
+        // Grid modes stay aligned to the last page group.
+        if !self.layout_dirty && !self.view_mode.is_grid() {
+            self.scroll_y = self.layout.content_height;
+        }
     }
 
     fn commit_goto(&mut self) {

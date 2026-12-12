@@ -46,6 +46,8 @@ Licensed under the MIT License.
 | `Enter` / `Shift+Enter` | Next / previous search result |
 | `Esc` | Close search |
 | `g45` | Go to page 45 |
+| `gg` / `G` | Go to the start / end of the PDF |
+| `Home` / `End` or `⌘↑` / `⌘↓` | Go to the start / end of the PDF |
 | Hold `?` | Show keyboard commands |
 | `S` | Show / hide toolbar |
 | `I` | Invert PDF |
@@ -54,7 +56,9 @@ Licensed under the MIT License.
 | `J` | Slower pacer (longer time per page in page-turn mode) |
 | `L` | Faster pacer (shorter time per page in page-turn mode) |
 | `Ctrl/⌘ K` | Crop page margins (visual only; the PDF is not modified) |
-| `Space` | Next page / page group |
+| `Space` or `→` | Next page / page group |
+| `←` | Previous page / page group (snaps to the top of the current one first) |
+| `↓` / `↑` | Scroll down / up; in grid modes, next / previous page group |
 | `Shift+Space` | Snap to the top of the current page/group; if already there, go to the previous page/group |
 | `+` / `-` | Zoom in / out |
 | `O` or `Ctrl/⌘ O` | Open a PDF |
@@ -65,7 +69,7 @@ Licensed under the MIT License.
 | Pinch / Ctrl-scroll | Zoom around pointer |
 | `1` | Fit width |
 | `2` | Fit height |
-| `3` | Two-page book spread: page 1 alone on the right, then 2–3, 4–5, … |
+| `3` | Two-page book spread with no gap at the spine: page 1 alone on the right, then 2–3, 4–5, … |
 | `4` | 2 rows of pages; columns adapt to the window |
 | `5` | 3 rows of pages; columns adapt to the window |
 | `6` | 4 rows of pages; columns adapt to the window |
