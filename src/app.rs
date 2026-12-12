@@ -12,6 +12,7 @@ use eframe::egui::{self, Color32, ColorImage, Key, Pos2, Rect, Sense, Stroke, Te
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver, Sender},
     time::{Duration, SystemTime},
 };
 
@@ -55,6 +56,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("⌘1–⌘8", "Switch to tab 1–8"),
     ("⌘9", "Switch to the last tab"),
     ("F / ⌃⌘F", "Toggle fullscreen"),
+    ("⌘⇧ click", "Open this spot in the LaTeX source (SyncTeX)"),
     ("Ctrl/⌘ C / right-click", "Copy selected PDF text"),
 ];
 
@@ -223,6 +225,9 @@ pub struct KvikkApp {
     link_probe_signature: Option<(usize, i32, i32)>,
     hover_link_target: Option<LinkTarget>,
 
+    inverse_search_tx: Sender<String>,
+    inverse_search_rx: Receiver<String>,
+
     auto_reload: bool,
     next_reload_check: f64,
     reload_candidate: Option<FileStamp>,
@@ -260,6 +265,8 @@ impl KvikkApp {
                     TextureOptions::LINEAR,
                 )
             });
+
+        let (inverse_search_tx, inverse_search_rx) = mpsc::channel();
 
         Self {
             backend,
@@ -320,6 +327,8 @@ impl KvikkApp {
             link_probe_id: 0,
             link_probe_signature: None,
             hover_link_target: None,
+            inverse_search_tx,
+            inverse_search_rx,
             auto_reload: true,
             next_reload_check: 0.0,
             reload_candidate: None,
@@ -2106,7 +2115,15 @@ impl KvikkApp {
         }
 
         self.handle_link_hover(ui, &response, &screen_pages);
-        self.handle_selection_input(ui, &response, viewport, &screen_pages);
+        let inverse_click = response.hovered()
+            && ui.ctx().input(|i| {
+                i.pointer.primary_pressed() && i.modifiers.command && i.modifiers.shift
+            });
+        if inverse_click {
+            self.start_inverse_search(ui.ctx(), &screen_pages);
+        } else {
+            self.handle_selection_input(ui, &response, viewport, &screen_pages);
+        }
         if self.selection_anchor.is_some() {
             response.context_menu(|ui| {
                 if ui.button("Copy").clicked() {
@@ -2227,6 +2244,10 @@ impl KvikkApp {
         if !response.clicked() {
             return;
         }
+        // ⌘⇧-click is inverse search, not link following.
+        if ui.ctx().input(|i| i.modifiers.command && i.modifiers.shift) {
+            return;
+        }
         let Some(pos) = response.interact_pointer_pos() else { return };
         let Some(document) = self.document.as_ref() else { return };
         let Some((placed, rect)) = screen_pages.iter().find(|(_, rect)| rect.contains(pos)) else { return };
@@ -2250,6 +2271,37 @@ impl KvikkApp {
             y_pt,
         });
         ui.ctx().request_repaint();
+    }
+
+    fn start_inverse_search(&mut self, ctx: &egui::Context, screen_pages: &[(PlacedPage, Rect)]) {
+        let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) else { return };
+        let Some(pdf) = self
+            .active_tab
+            .and_then(|index| self.tabs.get(index))
+            .and_then(|tab| tab.path.clone())
+        else {
+            return;
+        };
+        let Some(document) = self.document.as_ref() else { return };
+        let Some((placed, rect)) = screen_pages.iter().find(|(_, rect)| rect.contains(pos)) else {
+            return;
+        };
+        let metric = document.pages[placed.page];
+        let (x_pt, y_pt) = screen_point_to_pdf(pos, *rect, metric.width_pt, metric.height_pt, placed.crop);
+        let page = placed.page + 1;
+        let y_from_top = metric.height_pt - y_pt;
+
+        self.selection_anchor = None;
+        self.selection_focus = None;
+        self.status = "Looking up the LaTeX source…".into();
+        crate::synctex::spawn_inverse_search(
+            pdf,
+            page,
+            x_pt,
+            y_from_top,
+            self.inverse_search_tx.clone(),
+            ctx.clone(),
+        );
     }
 
     fn hit_test_glyph(&self, pos: Pos2, screen_pages: &[(PlacedPage, Rect)]) -> Option<SelectionPoint> {
@@ -2626,6 +2678,9 @@ impl eframe::App for KvikkApp {
             self.open_path(path);
         }
         self.poll_backend(&ctx);
+        while let Ok(message) = self.inverse_search_rx.try_recv() {
+            self.status = message;
+        }
         self.poll_file_changes(&ctx);
         self.pump_indexing();
 

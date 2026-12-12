@@ -5,6 +5,7 @@ mod layout;
 mod macos;
 mod model;
 mod platform;
+mod synctex;
 
 #[cfg(not(target_os = "macos"))]
 use app::KvikkApp;

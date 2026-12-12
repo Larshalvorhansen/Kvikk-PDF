@@ -80,10 +80,38 @@ Licensed under the MIT License.
 | `Ctrl/⌘ 9` | Switch to the last tab |
 | `F` or `⌃⌘F` (macOS) | Toggle fullscreen |
 | `Ctrl/⌘ C` or right-click → Copy | Copy selected text |
+| `⌘⇧`-click (`Ctrl+Shift`-click) | Jump to the LaTeX source line in your editor (SyncTeX) |
 
 Modes `4`–`8` keep a fixed row count but calculate their column count from the current window shape and the PDF’s average page aspect ratio. Resizing the window therefore changes how many pages fit in each navigation group without changing the requested number of rows. Mode `9` remains a fully dynamic whole-document overview. For example, a ten-page portrait PDF will typically use a compact layout such as 5×2, while a roughly 300-page PDF may use around 24–26 columns depending on the window aspect ratio.
 
 On macOS, `⌘Tab`/`⌘⇧Tab` are normally reserved by the operating system for application switching, so Kvikk supports the conventional `Ctrl/⌘ + Shift + T` shortcut for reopening the most recently closed tab instead.
+
+## LaTeX: jump from the PDF to the source (SyncTeX)
+
+`⌘⇧`-click (`Ctrl+Shift`-click on Linux/Windows) anywhere in a PDF to open the matching line of the `.tex` source in your editor, like Skim's inverse search. Combined with auto-reload this gives a tight edit → build → read loop.
+
+Requirements:
+
+- Compile with SyncTeX enabled, e.g. `latexmk -pdf -synctex=1 main.tex` (VimTeX does this by default).
+- The `synctex` tool, which ships with TeX Live and MacTeX. Kvikk also looks in the usual TeX, Homebrew and Nix locations, so it works when launched from Finder.
+
+By default Kvikk runs the VimTeX command, which finds the right running Neovim by itself:
+
+```sh
+nvim --headless -c "VimtexInverseSearch %l '%f'"
+```
+
+To use something else, put an `inverse_search` line in `~/.config/kvikk/kvikk.conf` (`%f` = file, `%l` = line, `%c` = column; no extra quoting needed around `%f`):
+
+```ini
+# Plain Neovim listening on a socket (start it with: nvim --listen /tmp/nvim.sock)
+inverse_search = nvim --server /tmp/nvim.sock --remote-send "<C-\\><C-N>:drop %f | %l<CR>"
+
+# VS Code
+# inverse_search = code -g %f:%l
+```
+
+The `KVIKK_INVERSE_SEARCH` environment variable overrides the config file. The result or any error is shown in the toolbar.
 
 ## About
 

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added SyncTeX inverse search: `⌘⇧`-click (`Ctrl+Shift`-click) jumps to the matching `.tex` line in your editor. Defaults to Neovim + VimTeX; any editor can be configured with `inverse_search` in `~/.config/kvikk/kvikk.conf` or `KVIKK_INVERSE_SEARCH`.
 - Removed the gap between the two pages in view mode `3`; the pages now meet at the spine like an open book.
 - Added `gg` to go to the start and `G` to go to the end of the PDF. `Home`/`End` and `⌘↑`/`⌘↓` do the same.
 - Added arrow keys: `→`/`←` turn to the next/previous page or page group, and `↓`/`↑` scroll. In grid modes, `↓`/`↑` step one page group so the grid stays aligned.
