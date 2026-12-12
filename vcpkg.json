@@ -1,6 +1,6 @@
 {
   "name": "kvikk-native-deps",
-  "version-string": "0.5.2",
+  "version-string": "0.6.3",
   "dependencies": [
     "leptonica",
     "tesseract"
